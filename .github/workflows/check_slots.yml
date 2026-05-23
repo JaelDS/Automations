@@ -1,0 +1,125 @@
+name: QLD Booking Checker
+
+on:
+  schedule:
+    - cron: "0 * * * *"     # every hour, on the hour (UTC)
+  workflow_dispatch:
+    inputs:
+      mock_mode:
+        description: "Run in mock mode (no real portal call)"
+        type: boolean
+        default: false
+      discover_mode:
+        description: "Discover location names (requires real booking)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    env:
+      BOOKING_REF:      ${{ secrets.BOOKING_REF }}
+      BOOKING_EMAIL:    ${{ secrets.BOOKING_EMAIL }}
+      NTFY_TOPIC:       ${{ secrets.NTFY_TOPIC }}
+      GH_PAT:           ${{ secrets.GH_PAT }}
+      GH_REPO:          ${{ vars.GH_REPO }}
+      STOP_ALERTS:      ${{ vars.STOP_ALERTS }}
+      BOOKING_DATETIME: ${{ vars.BOOKING_DATETIME }}
+      BOOKING_LOCATION: ${{ vars.BOOKING_LOCATION }}
+      MOCK_MODE:        ${{ inputs.mock_mode || 'false' }}
+      DISCOVER_MODE:    ${{ inputs.discover_mode || 'false' }}
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: qld-booking-checker/requirements.txt
+
+      - name: Install dependencies
+        working-directory: qld-booking-checker
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Guard — STOP_ALERTS
+        id: stop_guard
+        run: |
+          if [ "${STOP_ALERTS,,}" = "true" ]; then
+            echo "[GUARD] STOP_ALERTS is true — exiting"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "[GUARD] STOP_ALERTS is false — continuing"
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Guard — 48hr window
+        id: window_guard
+        if: steps.stop_guard.outputs.skip != 'true'
+        run: |
+          if [ -z "${BOOKING_DATETIME}" ]; then
+            echo "[GUARD] BOOKING_DATETIME is empty — skipping window guard"
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Compute hours remaining until booking (UTC)
+          booking_ts=$(date -u -d "${BOOKING_DATETIME} UTC" +%s 2>/dev/null || echo "0")
+          if [ "$booking_ts" = "0" ]; then
+            echo "[GUARD] Could not parse BOOKING_DATETIME='${BOOKING_DATETIME}' — skipping window guard"
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          now_ts=$(date -u +%s)
+          delta=$(( booking_ts - now_ts ))
+          hours=$(( delta / 3600 ))
+          echo "[GUARD] Hours until booking: ${hours}"
+          if [ "$hours" -lt 48 ]; then
+            echo "[GUARD] 48hr window reached — stopping monitor"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Notify window closed + set STOP_ALERTS
+        if: steps.window_guard.outputs.skip == 'true'
+        working-directory: qld-booking-checker
+        run: |
+          python -c "from checker import notify; notify.notify_window_closed('${BOOKING_DATETIME}', '${NTFY_TOPIC}'); notify.set_stop_alerts('${GH_REPO}', '${GH_PAT}', 'true')"
+
+      - name: Run scraper
+        id: scrape
+        if: steps.stop_guard.outputs.skip != 'true' && steps.window_guard.outputs.skip != 'true'
+        working-directory: qld-booking-checker
+        run: |
+          set -o pipefail
+          python -m checker.scrape > /tmp/slots.json
+          echo "[WORKFLOW] scraper output ($(wc -c < /tmp/slots.json) bytes):"
+          # Print payload but redact any potential JSON containing secrets (none expected)
+          cat /tmp/slots.json
+          # Pass to next step via env-file
+          {
+            echo 'SLOTS_JSON<<__END__'
+            cat /tmp/slots.json
+            echo '__END__'
+          } >> "$GITHUB_ENV"
+
+      - name: Dispatch notifications
+        if: steps.stop_guard.outputs.skip != 'true' && steps.window_guard.outputs.skip != 'true'
+        working-directory: qld-booking-checker
+        run: |
+          python -m checker.notify
+
+      - name: Notify error on failure
+        if: failure()
+        working-directory: qld-booking-checker
+        run: |
+          python -c "from checker import notify; notify.notify_error('Checker workflow failed on run ${{ github.run_id }} — see Actions log', '${NTFY_TOPIC}')" || true
